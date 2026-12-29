@@ -1,0 +1,122 @@
+name: Gerar APK
+on: [push, workflow_dispatch]
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '8.9' }
+      - name: Montar o projeto Android
+        run: |
+          mkdir -p android
+          cat > android/settings.gradle <<'FIM'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          FIM
+          mkdir -p android/app
+          cat > android/app/build.gradle <<'FIM'
+          plugins { id 'com.android.application' version '8.7.3' }
+          android {
+            namespace 'com.pixelfootball.retro'
+            compileSdk 34
+            defaultConfig { applicationId 'com.pixelfootball.retro'; minSdk 24; targetSdk 34; versionCode 1; versionName '1.0' }
+            compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+          }
+          FIM
+          mkdir -p android/app/src/main
+          cat > android/app/src/main/AndroidManifest.xml <<'FIM'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.BLUETOOTH"/>
+            <uses-permission android:name="android.permission.BLUETOOTH_ADMIN"/>
+            <uses-permission android:name="android.permission.BLUETOOTH_CONNECT"/>
+            <uses-permission android:name="android.permission.BLUETOOTH_SCAN"/>
+            <uses-permission android:name="android.permission.BLUETOOTH_ADVERTISE"/>
+            <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION"/>
+            <uses-permission android:name="android.permission.INTERNET"/>
+            <application android:label="Pixel Football Retro" android:theme="@android:style/Theme.NoTitleBar.Fullscreen">
+              <activity android:name=".MainActivity" android:exported="true" android:screenOrientation="sensorLandscape" android:configChanges="orientation|screenSize|keyboardHidden">
+                <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
+              </activity>
+            </application>
+          </manifest>
+          FIM
+          mkdir -p android/app/src/main/java/com/pixelfootball/retro
+          cat > android/app/src/main/java/com/pixelfootball/retro/MainActivity.java <<'FIM'
+          package com.pixelfootball.retro;
+          import android.app.Activity; import android.bluetooth.*; import android.content.*; import android.content.pm.PackageManager;
+          import android.os.*; import android.view.*; import android.webkit.*; import java.io.*; import java.util.*; import java.util.concurrent.*; import org.json.JSONObject;
+          public class MainActivity extends Activity {
+            static final UUID ID = UUID.fromString("7a1f3c2e-5b8d-4e0a-9c44-2f6d1b9e8a10");
+            WebView web; BluetoothAdapter bt; BluetoothServerSocket server; volatile BluetoothSocket sock;
+            final ExecutorService out = Executors.newSingleThreadExecutor();
+            public void onCreate(Bundle b) {
+              super.onCreate(b); bt = BluetoothAdapter.getDefaultAdapter();
+              getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+              getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_FULLSCREEN | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
+              web = new WebView(this); web.getSettings().setJavaScriptEnabled(true); web.getSettings().setDomStorageEnabled(true);
+              web.getSettings().setMediaPlaybackRequiresUserGesture(false);
+              web.addJavascriptInterface(this, "BT"); setContentView(web); web.loadUrl("file:///android_asset/index.html");
+              registerReceiver(found, new IntentFilter(BluetoothDevice.ACTION_FOUND)); ask();
+            }
+            void ask() {
+              String[] p = Build.VERSION.SDK_INT >= 31 ? new String[]{"android.permission.BLUETOOTH_CONNECT","android.permission.BLUETOOTH_SCAN","android.permission.BLUETOOTH_ADVERTISE"} : new String[]{"android.permission.ACCESS_FINE_LOCATION"};
+              for (String x : p) if (checkSelfPermission(x) != PackageManager.PERMISSION_GRANTED) { requestPermissions(p, 1); return; }
+            }
+            void js(String code) { runOnUiThread(() -> web.evaluateJavascript(code, null)); }
+            void state(String s, String m) { js("btState(" + JSONObject.quote(s) + "," + JSONObject.quote(m) + ")"); }
+            void device(BluetoothDevice d) { try { js("btDevice(" + JSONObject.quote(d.getName() == null ? d.getAddress() : d.getName()) + "," + JSONObject.quote(d.getAddress()) + ")"); } catch (SecurityException e) {} }
+            final BroadcastReceiver found = new BroadcastReceiver() { public void onReceive(Context c, Intent i) { BluetoothDevice d = i.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE); if (d != null) device(d); } };
+            boolean ready() {
+              ask(); if (bt == null) { state("err", "Este celular não tem Bluetooth"); return false; }
+              try { if (!bt.isEnabled()) { startActivity(new Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE)); state("err", "Ligue o Bluetooth e tente de novo"); return false; } }
+              catch (SecurityException e) { state("err", "Permita o Bluetooth e tente de novo"); return false; }
+              return true;
+            }
+            @JavascriptInterface public void listen() {
+              if (!ready() || server != null) return;
+              try {
+                startActivity(new Intent(BluetoothAdapter.ACTION_REQUEST_DISCOVERABLE).putExtra(BluetoothAdapter.EXTRA_DISCOVERABLE_DURATION, 300));
+                server = bt.listenUsingRfcommWithServiceRecord("PixelFootball", ID);
+                final BluetoothServerSocket s = server;
+                new Thread(() -> { try { while (true) read(s.accept()); } catch (IOException e) {} }).start();
+              } catch (Exception e) { state("err", "Não foi possível criar a partida"); }
+            }
+            @JavascriptInterface public void scan() {
+              if (!ready()) return;
+              try { for (BluetoothDevice d : bt.getBondedDevices()) device(d); bt.cancelDiscovery(); bt.startDiscovery(); }
+              catch (SecurityException e) { state("err", "Permita o Bluetooth e tente de novo"); }
+            }
+            @JavascriptInterface public void connect(String address) {
+              if (!ready()) return;
+              new Thread(() -> {
+                try { bt.cancelDiscovery(); BluetoothSocket s = bt.getRemoteDevice(address).createRfcommSocketToServiceRecord(ID); s.connect(); read(s); }
+                catch (Exception e) { state("err", "Não conectou. O outro celular criou a partida?"); }
+              }).start();
+            }
+            void read(BluetoothSocket s) {
+              close(); sock = s;
+              new Thread(() -> {
+                try { BufferedReader in = new BufferedReader(new InputStreamReader(s.getInputStream(), "UTF-8")); state("on", ""); String line; while ((line = in.readLine()) != null) js("btGot(" + JSONObject.quote(line) + ")"); }
+                catch (IOException e) {}
+                if (sock == s) { sock = null; state("off", ""); }
+              }).start();
+            }
+            @JavascriptInterface public void send(String line) {
+              final BluetoothSocket s = sock; if (s == null) return;
+              out.execute(() -> { try { s.getOutputStream().write((line + "\n").getBytes("UTF-8")); } catch (IOException e) { try { s.close(); } catch (IOException x) {} } });
+            }
+            void close() { BluetoothSocket s = sock; sock = null; if (s != null) try { s.close(); } catch (IOException e) {} }
+            @JavascriptInterface public void stop() { close(); try { if (server != null) server.close(); } catch (IOException e) {} server = null; }
+            public void onDestroy() { stop(); unregisterReceiver(found); super.onDestroy(); }
+          }
+          FIM
+          mkdir -p android/app/src/main/assets
+          cp index.html android/app/src/main/assets/
+          curl -fsSL https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js -o android/app/src/main/assets/three.min.js
+      - run: gradle -p android assembleDebug
+      - uses: actions/upload-artifact@v4
+        with: { name: PixelFootballRetro-APK, path: android/app/build/outputs/apk/debug/app-debug.apk }
